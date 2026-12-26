@@ -311,7 +311,7 @@ pub struct SignatureEditorRust {
     /// The bytes of the images AI made in this window, by host address: Save uploads the ones
     /// the saved signature shows.
     made: std::collections::HashMap<String, Vec<u8>>,
-    /// Image URLs already requested in this window so typing in HTML mode never refetches them.
+    /// The images asked for since the window opened: an edit of the HTML asks once for each.
     requested_images: std::collections::HashSet<String>,
     save_waits: bool,
 }
@@ -487,21 +487,15 @@ fn html_images(html: &str) -> Vec<String> {
     urls
 }
 
-/// The images embedded in a signature's HTML: hosted images always, plus public `https://`
-/// images for custom HTML signatures.
+/// The images in a signature's HTML: the person's own HTML can show any `https:` image.
 fn signature_html_images(sig: &Signature) -> Vec<String> {
-    let mut urls = html_images(&sig.html);
-    if sig.design == Design::Custom {
-        for url in hyperbox_signature::remote_images(&sig.html) {
-            if !urls.contains(&url) {
-                urls.push(url);
-            }
-        }
+    match sig.design {
+        Design::Custom => hyperbox_signature::remote_images(&sig.html),
+        Design::Builtin(_) | Design::Ai => html_images(&sig.html),
     }
-    urls
 }
 
-/// Every image the signature shows: the logo, hosted HTML images, and custom HTML HTTPS images.
+/// Every image the signature shows: the logo and the ones in its HTML.
 fn image_urls(sig: &Signature) -> Vec<String> {
     let mut urls: Vec<String> = sig.fields.logo.iter().map(|l| l.url.clone()).collect();
     for url in signature_html_images(sig) {
@@ -692,6 +686,7 @@ impl qobject::SignatureEditor {
             rust.found = None;
             rust.picked = None;
             rust.save_waits = false;
+            rust.requested_images.clear();
         }
         self.as_mut().set_account(account);
         self.as_mut().set_address(address.clone());
@@ -731,13 +726,7 @@ impl qobject::SignatureEditor {
         if let Some(l) = logo.filter(|_| image.is_empty()) {
             self.as_mut().fetch_logo(l);
         }
-        let own: Vec<String> = self
-            .edits()
-            .map(|e| signature_html_images(&e.sig))
-            .unwrap_or_default();
-        for url in own {
-            self.as_mut().fetch_image(url);
-        }
+        self.as_mut().fetch_images();
         self.refresh("fresh", String::new());
     }
 
@@ -775,7 +764,18 @@ impl qobject::SignatureEditor {
         });
     }
 
-    /// An AI design's or custom HTML signature's own image, fetched once for the preview.
+    /// The images in the signature's HTML, for the preview.
+    fn fetch_images(mut self: Pin<&mut Self>) {
+        let urls = self
+            .edits()
+            .map(|e| signature_html_images(&e.sig))
+            .unwrap_or_default();
+        for url in urls {
+            self.as_mut().fetch_image(url);
+        }
+    }
+
+    /// An image in the signature's HTML, fetched once for the preview.
     fn fetch_image(mut self: Pin<&mut Self>, url: String) {
         if self.rust().known.contains_key(&url)
             || self.rust().requested_images.contains(&url)
@@ -793,14 +793,11 @@ impl qobject::SignatureEditor {
             let Some(bytes) = crate::thread_reader::remote_image(&url).await else {
                 return;
             };
-            let Ok(picked) = logo::read(bytes) else {
-                return;
-            };
             let _ = qt.queue(move |mut editor| {
                 if editor.rust().open_generation != generation {
                     return;
                 }
-                let data = preview::data_url(&picked.bytes, picked.mime);
+                let data = preview::image_data_url(&bytes);
                 editor.as_mut().rust_mut().known.insert(
                     url,
                     KnownLogo {
@@ -1160,13 +1157,7 @@ impl qobject::SignatureEditor {
             },
             Some("html"),
         );
-        let urls: Vec<String> = self
-            .edits()
-            .map(|e| signature_html_images(&e.sig))
-            .unwrap_or_default();
-        for url in urls {
-            self.as_mut().fetch_image(url);
-        }
+        self.fetch_images();
     }
 
     fn use_design_again(mut self: Pin<&mut Self>) {
@@ -1250,6 +1241,12 @@ impl qobject::SignatureEditor {
             detail: hyperbox_analytics::Backend::parse(backend.id())
                 .map(hyperbox_analytics::Detail::Backend),
         });
+        // An AI design has its images on the image host: the ones the person's own HTML loads from
+        // elsewhere go there with it.
+        let remote = match current.design {
+            Design::Custom => hyperbox_signature::remote_images(&current.html),
+            Design::Builtin(_) | Design::Ai => Vec::new(),
+        };
         let model = Some(self.ai_model().to_string()).filter(|m| !m.is_empty());
         // Every signature run has the agent's tools: its own folder, the web, images.
         let spec = Spec {
@@ -1277,7 +1274,8 @@ impl qobject::SignatureEditor {
                     if asks {
                         tell.step(MAKING_IMAGES);
                     }
-                    let report = images::resolve(&mut answer.value, folder.as_deref()).await;
+                    let report =
+                        images::resolve(&mut answer.value, folder.as_deref(), &remote).await;
                     for note in report.notes {
                         tell.line(note);
                     }
